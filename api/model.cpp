@@ -780,7 +780,8 @@ void Model::generateMixedOrder()
     vector<Combination*> vecCombo;
 
     // sort parameter vector by order to generate parameter combinations
-    sort( m_parameters.begin(), m_parameters.end(), GreaterThanByOrder() );
+    // (parameters of the same order tie, so the result depends on the sort algorithm: see pictSort)
+    pictSort( m_parameters.begin(), m_parameters.end(), GreaterThanByOrder() );
 
     bool r1 = mapExclusionsToPseudoParameters();
     bool r2 = excludeConflictingParamValues();

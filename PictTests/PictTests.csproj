@@ -16,6 +16,16 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Update="ExpectedRows.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- The tests run against the same native libraries that PictNet.csproj packs -->
+  <ItemGroup>
+    <None Include="..\pictApiDll\$(Configuration)\PictApi.dll" Link="PictApi.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\pictApiDll\$(Configuration)\PictApi.dll')" />
+    <None Include="..\pictApiSo\bin\x64\$(Configuration)\libPictApi.so" Link="libPictApi.so" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\pictApiSo\bin\x64\$(Configuration)\libPictApi.so')" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Using Include="Microsoft.VisualStudio.TestTools.UnitTesting" />
   </ItemGroup>
 

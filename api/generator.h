@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <functional>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 
@@ -97,39 +98,219 @@ typename _Col::iterator __map_erase
 //
 // Random numbers for one generation, seeded by Model::SetRandomSeed
 //
-// A generation seeds and draws on a single thread, so the random state only has to be per thread
-// for concurrent generations in one process to stay reproducible. The MSVC CRT already keeps the
-// rand() state per thread. glibc's rand() is process-wide, so concurrent generations would
-// interleave draws; there we run glibc's own rand() algorithm on per-thread state instead, which
-// keeps the generated rows identical to what rand() produced for a single generation.
+// The generator is compiled in rather than taken from the C runtime, so the rows generated for a
+// given model and seed are the same on every platform: rand() is a different algorithm in every
+// C runtime (the MSVC CRT and glibc return different sequences for the same seed).
 //
-#if defined(__GLIBC__)
-struct PictRandomState
+// The algorithm is the one behind glibc's rand(): the TYPE_3 additive feedback generator
+// x[i] = x[i-3] + x[i-31], seeded by the Lehmer generator 16807 * x mod (2^31 - 1), returning
+// the top 31 bits. It returns exactly what glibc's srand()/rand() return, which keeps the rows
+// identical to what the Linux build has always generated.
+//
+// A generation seeds and draws on a single thread, so keeping the state per thread is enough
+// for concurrent generations in one process to stay reproducible.
+//
+class PictRandom
 {
-    random_data data{};
-    int32_t     buffer[ 32 ]{}; // 128 bytes selects the same TYPE_3 generator that rand() uses
+public:
+    PictRandom() { Seed( 1 ); }
 
-    PictRandomState() { initstate_r( 1, reinterpret_cast<char*>( buffer ), sizeof( buffer ), &data ); }
+    void Seed( uint32_t seed )
+    {
+        if( seed == 0 ) seed = 1;
+
+        int32_t word = static_cast<int32_t>( seed );
+        m_state[ 0 ] = seed;
+        for( size_t i = 1; i < Degree; ++i )
+        {
+            // word = 16807 * word mod (2^31 - 1), without overflowing 32 bits
+            int32_t hi = word / 127773;
+            int32_t lo = word % 127773;
+            word = 16807 * lo - 2836 * hi;
+            if( word < 0 ) word += 2147483647;
+            m_state[ i ] = static_cast<uint32_t>( word );
+        }
+
+        m_front = Separation;
+        m_rear  = 0;
+        for( size_t i = 0; i < Degree * 10; ++i ) Next();
+    }
+
+    // Uniform in [0, 2^31)
+    int Next()
+    {
+        m_state[ m_front ] += m_state[ m_rear ];
+        uint32_t result = m_state[ m_front ] >> 1;
+        m_front = ( m_front + 1 ) % Degree;
+        m_rear  = ( m_rear  + 1 ) % Degree;
+        return static_cast<int>( result );
+    }
+
+private:
+    static const size_t Degree     = 31;
+    static const size_t Separation = 3;
+
+    uint32_t m_state[ Degree ];
+    size_t   m_front;
+    size_t   m_rear;
 };
 
-inline random_data& pictRandomData()
+inline PictRandom& pictRandom()
 {
-    thread_local PictRandomState state;
-    return state.data;
+    thread_local PictRandom random;
+    return random;
 }
 
-inline void pictSrand( unsigned int seed ) { srandom_r( seed, &pictRandomData() ); }
-inline int  pictRand()
-{
-    int32_t result;
-    random_r( &pictRandomData(), &result );
-    return result;
-}
-#else
-inline void pictSrand( unsigned int seed ) { srand( seed ); }
-inline int  pictRand() { return rand(); }
-#endif
+inline void pictSrand( unsigned int seed ) { pictRandom().Seed( seed ); }
+inline int  pictRand() { return pictRandom().Next(); }
 
+
+//
+// Sort for ranges whose order decides which rows are generated
+//
+// std::sort does not define the order of elements that compare equal, and the standard libraries
+// disagree on it (MSVC and libstdc++ switch from insertion sort to quicksort at different sizes),
+// so a model's parameters, which all compare equal when they share one order, ended up in a
+// different sequence on each platform as soon as there were more than 16 of them.
+//
+// This is the algorithm of libstdc++'s std::sort (introsort: median-of-three quicksort down to
+// runs of 16 elements, heap sort for a run that keeps splitting badly, then one insertion sort
+// over the whole range), compiled in so that every platform orders ties the way the Linux
+// build always has.
+//
+namespace pictsort
+{
+const std::ptrdiff_t Threshold = 16;
+
+template<class _It, class _Pred>
+void linearInsert( _It first, _It pos, _Pred& less, bool guarded )
+{
+    auto value = *pos;
+    if( guarded && less( value, *first ) )
+    {
+        for( ; pos != first; --pos ) *pos = *( pos - 1 );
+    }
+    else
+    {
+        // an element not greater than value is known to sit before pos
+        for( ; less( value, *( pos - 1 ) ); --pos ) *pos = *( pos - 1 );
+    }
+    *pos = value;
+}
+
+template<class _It, class _Pred>
+void insertionSort( _It first, _It last, _Pred& less )
+{
+    if( first == last ) return;
+
+    _It guardedEnd = ( last - first > Threshold ) ? first + Threshold : last;
+    for( _It i = first + 1; i != guardedEnd; ++i ) pictsort::linearInsert( first, i, less, true );
+    for( _It i = guardedEnd; i != last; ++i )       pictsort::linearInsert( first, i, less, false );
+}
+
+// sift value down from the hole to a leaf, then back up to its place (bottom-up heap sort)
+template<class _It, class _Value, class _Pred>
+void adjustHeap( _It first, std::ptrdiff_t hole, std::ptrdiff_t count, _Value value, _Pred& less )
+{
+    const std::ptrdiff_t top = hole;
+    std::ptrdiff_t child = hole;
+    while( child < ( count - 1 ) / 2 )
+    {
+        child = 2 * ( child + 1 );
+        if( less( first[ child ], first[ child - 1 ] ) ) --child;
+        first[ hole ] = first[ child ];
+        hole = child;
+    }
+    if( ( count & 1 ) == 0 && child == ( count - 2 ) / 2 )
+    {
+        child = 2 * ( child + 1 );
+        first[ hole ] = first[ child - 1 ];
+        hole = child - 1;
+    }
+
+    for( std::ptrdiff_t parent = ( hole - 1 ) / 2;
+         hole > top && less( first[ parent ], value );
+         parent = ( hole - 1 ) / 2 )
+    {
+        first[ hole ] = first[ parent ];
+        hole = parent;
+    }
+    first[ hole ] = value;
+}
+
+template<class _It, class _Pred>
+void heapSort( _It first, _It last, _Pred& less )
+{
+    std::ptrdiff_t count = last - first;
+    if( count < 2 ) return;
+
+    for( std::ptrdiff_t parent = ( count - 2 ) / 2; parent >= 0; --parent )
+    {
+        pictsort::adjustHeap( first, parent, count, first[ parent ], less );
+    }
+    for( std::ptrdiff_t end = count - 1; end > 0; --end )
+    {
+        auto value = first[ end ];
+        first[ end ] = first[ 0 ];
+        pictsort::adjustHeap( first, 0, end, value, less );
+    }
+}
+
+template<class _It, class _Pred>
+_It partitionAroundMedian( _It first, _It last, _Pred& less )
+{
+    // move the median of the first, middle and last candidates to the front as the pivot
+    _It a = first + 1;
+    _It b = first + ( last - first ) / 2;
+    _It c = last - 1;
+    _It median = less( *a, *b ) ? ( less( *b, *c ) ? b : ( less( *a, *c ) ? c : a ) )
+                                : ( less( *a, *c ) ? a : ( less( *b, *c ) ? c : b ) );
+    std::swap( *first, *median );
+
+    _It pivot = first;
+    _It lo    = first + 1;
+    _It hi    = last;
+    for( ;; )
+    {
+        while( less( *lo, *pivot ) ) ++lo;
+        --hi;
+        while( less( *pivot, *hi ) ) --hi;
+        if( !( lo < hi ) ) return lo;
+        std::swap( *lo, *hi );
+        ++lo;
+    }
+}
+
+template<class _It, class _Pred>
+void quickSortRuns( _It first, _It last, int depthLimit, _Pred& less )
+{
+    while( last - first > Threshold )
+    {
+        if( depthLimit == 0 )
+        {
+            // input that defeats the pivot choice
+            pictsort::heapSort( first, last, less );
+            return;
+        }
+        --depthLimit;
+        _It cut = pictsort::partitionAroundMedian( first, last, less );
+        pictsort::quickSortRuns( cut, last, depthLimit, less );
+        last = cut;
+    }
+}
+}
+
+template<class _It, class _Pred>
+void pictSort( _It first, _It last, _Pred less )
+{
+    if( first == last ) return;
+
+    int log2 = 0;
+    for( std::ptrdiff_t n = last - first; n > 1; n >>= 1 ) ++log2;
+
+    pictsort::quickSortRuns( first, last, log2 * 2, less );
+    pictsort::insertionSort( first, last, less );
+}
 
 #ifdef __cplusplus
 extern "C"

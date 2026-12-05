@@ -17,19 +17,19 @@ namespace PictTests
 
             List<List<int>> expected =
             [
-                [0, 0, 1, 1],
-                [0, 1, 0, 2],
-                [0, 2, 0, 0],
-                [0, 2, 2, 1],
-                [0, 1, 1, 0],
-                [0, 1, 0, 1],
-                [0, 2, 1, 2],
                 [0, 0, 1, 3],
+                [0, 2, 1, 1],
+                [0, 2, 0, 3],
+                [0, 1, 2, 1],
+                [0, 0, 0, 1],
+                [0, 0, 2, 2],
+                [0, 2, 0, 2],
+                [0, 2, 2, 0],
                 [0, 1, 0, 3],
-                [0, 0, 2, 0],
-                [0, 1, 2, 2],
-                [0, 2, 2, 3],
-                [0, 0, 0, 2]
+                [0, 1, 1, 2],
+                [0, 0, 2, 3],
+                [0, 1, 0, 0],
+                [0, 0, 1, 0]
             ];
 
             Assert.HasCount(expected.Count, rows, "Unexpected row count.");
@@ -96,19 +96,19 @@ namespace PictTests
 
             List<List<string>> expected =
             [
-                ["A1", "B1", "C2", "D2"],
-                ["A1", "B2", "C1", "D3"],
-                ["A1", "B3", "C1", "D1"],
-                ["A1", "B3", "C3", "D2"],
-                ["A1", "B2", "C2", "D1"],
-                ["A1", "B2", "C1", "D2"],
-                ["A1", "B3", "C2", "D3"],
                 ["A1", "B1", "C2", "D4"],
+                ["A1", "B3", "C2", "D2"],
+                ["A1", "B3", "C1", "D4"],
+                ["A1", "B2", "C3", "D2"],
+                ["A1", "B1", "C1", "D2"],
+                ["A1", "B1", "C3", "D3"],
+                ["A1", "B3", "C1", "D3"],
+                ["A1", "B3", "C3", "D1"],
                 ["A1", "B2", "C1", "D4"],
-                ["A1", "B1", "C3", "D1"],
-                ["A1", "B2", "C3", "D3"],
-                ["A1", "B3", "C3", "D4"],
-                ["A1", "B1", "C1", "D3"]
+                ["A1", "B2", "C2", "D3"],
+                ["A1", "B1", "C3", "D4"],
+                ["A1", "B2", "C1", "D1"],
+                ["A1", "B1", "C2", "D1"]
             ];
 
             Assert.HasCount(expected.Count, combinations, "Unexpected combination count.");
@@ -138,6 +138,66 @@ namespace PictTests
             var mismatchCount = results.Count(result => result != expected);
             Assert.AreEqual(0, mismatchCount, $"{mismatchCount} of {results.Length} concurrent calls returned different rows than a sequential call");
         }
+
+        /// <summary>
+        /// The rows for a given input and seed must be the same on every platform, so each case is compared
+        /// against rows that are checked in (<c>ExpectedRows.txt</c>) instead of rows generated on this machine.
+        /// </summary>
+        [TestMethod]
+        [DynamicData(nameof(ExpectedRowsCases))]
+        public void GenerateIndices_MatchesCheckedInRows(string input)
+        {
+            var parts = input.Split(';');
+            var counts = parts[0].Split(',').Select(int.Parse).ToList();
+            var order = int.Parse(parts[1]);
+            var seed = uint.Parse(parts[2]);
+
+            var rows = Pict.GenerateIndices(counts, (uint)order, seed);
+
+            Assert.AreEqual(ExpectedRows.Value[input], DescribeRows(rows), $"Rows for {input} differ from ExpectedRows.txt");
+
+            foreach (var row in rows)
+            {
+                Assert.HasCount(counts.Count, row, "Unexpected column count in a row.");
+                Assert.IsTrue(row.Zip(counts).All(pair => pair.First >= 0 && pair.First < pair.Second), "Row holds an index outside its parameter's range.");
+            }
+
+            AssertAllPairsPresent(rows, counts, order);
+        }
+
+        /// <summary>
+        /// Same as <see cref="GenerateIndices_Concurrent_MatchesSequential"/>, but against the checked-in rows and
+        /// with different inputs and seeds running at the same time.
+        /// </summary>
+        [TestMethod]
+        public void GenerateIndices_ConcurrentMixedInputs_MatchCheckedInRows()
+        {
+            var inputs = ExpectedRows.Value.Keys.Where(input => ExpectedRows.Value[input].Length < 400).ToList();
+            Assert.IsGreaterThan(5, inputs.Count);
+
+            var mismatchCount = 0;
+            Parallel.For(0, 4000, new ParallelOptions { MaxDegreeOfParallelism = 16 }, i =>
+            {
+                var input = inputs[i % inputs.Count];
+                var parts = input.Split(';');
+                var rows = Pict.GenerateIndices(parts[0].Split(',').Select(int.Parse).ToList(), uint.Parse(parts[1]), uint.Parse(parts[2]));
+                if (DescribeRows(rows) != ExpectedRows.Value[input]) Interlocked.Increment(ref mismatchCount);
+            });
+
+            Assert.AreEqual(0, mismatchCount, $"{mismatchCount} concurrent calls returned different rows than ExpectedRows.txt");
+        }
+
+        private static string DescribeRows(List<List<int>> rows) => string.Join(" ", rows.Select(row => string.Join(",", row)));
+
+        /// <summary>Input ("counts;order;seed") to expected rows, from ExpectedRows.txt</summary>
+        private static readonly Lazy<Dictionary<string, string>> ExpectedRows = new(() =>
+            File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "ExpectedRows.txt"))
+                .Select(line => line.Trim())
+                .Where(line => line.Length > 0 && !line.StartsWith('#'))
+                .Select(line => line.Split(" => "))
+                .ToDictionary(parts => parts[0], parts => parts[1]));
+
+        public static IEnumerable<object[]> ExpectedRowsCases() => ExpectedRows.Value.Keys.Select(input => new object[] { input });
 
         public static IEnumerable<object[]> AllPairsCases()
         {
